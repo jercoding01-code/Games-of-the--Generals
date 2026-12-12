@@ -1,0 +1,17 @@
+{
+  "name": "Generals",
+  "short_name": "Generals",
+  "description": "Two hidden armies. Bluff, deduce, and capture or march your Flag across the board.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#2b443d",
+  "theme_color": "#2b443d",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

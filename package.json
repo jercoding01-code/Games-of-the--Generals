@@ -1,0 +1,24 @@
+{
+  "name": "generals-monorepo",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "npm run build --workspace=@generals/engine && concurrently -k -n server,web -c blue,green \"npm run dev --workspace=@generals/server\" \"npm run dev --workspace=@generals/web\"",
+    "dev:server": "npm run build --workspace=@generals/engine && npm run dev --workspace=@generals/server",
+    "dev:web": "npm run dev --workspace=@generals/web",
+    "build": "npm run build --workspace=@generals/engine && npm run build --workspace=@generals/server && npm run build --workspace=@generals/web",
+    "typecheck": "npm run build --workspace=@generals/engine && npm run typecheck --workspace=@generals/engine && npm run typecheck --workspace=@generals/server && npm run typecheck --workspace=@generals/web",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm test",
+    "start": "npm run build && npm run start --workspace=@generals/server"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "concurrently": "^9.1.2",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.6"
+  }
+}
