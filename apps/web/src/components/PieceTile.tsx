@@ -29,7 +29,7 @@ export function PieceTile({
         className="pc-wins"
         title={`${wins} clash win${wins === 1 ? '' : 's'}`}
       >
-        &starf;{wins}
+        ★{wins}
       </span>
     ) : null;
 
