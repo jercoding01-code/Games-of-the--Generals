@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import { RANK_INFO, other, type EndReason, type FlagId, type Player, type PlayerView } from '@generals/engine';
 import { describeLast, formatEndSummary, topSurvivor } from '../lib/helpers.js';
+import type { FeedbackSentiment } from '../net/api.js';
 import { Board } from './Board.js';
 import { FlagArt } from './FlagArt.js';
 import { PieceTile } from './PieceTile.js';
@@ -17,8 +18,16 @@ interface GameOverPanelProps {
   opponentConnected?: boolean;
   onPrimaryAction: () => void;
   onMainMenu: () => void;
+  onRateFeedback?: (sentiment: FeedbackSentiment) => void;
   emoteSlot?: ReactNode;
 }
+
+const QUICK_REACTIONS: ReadonlyArray<{ id: FeedbackSentiment; label: string }> = [
+  { id: 'love', label: 'Love it' },
+  { id: 'like', label: 'Like it' },
+  { id: 'meh', label: 'Meh' },
+  { id: 'hate', label: 'Hate it' },
+];
 
 export function GameOverPanel({
   view,
@@ -32,6 +41,7 @@ export function GameOverPanel({
   opponentConnected = true,
   onPrimaryAction,
   onMainMenu,
+  onRateFeedback,
   emoteSlot,
 }: GameOverPanelProps) {
   const isCancelled = reason === 'cancelled' || winner === null;
@@ -118,6 +128,24 @@ export function GameOverPanel({
       )}
 
       {emoteSlot}
+
+      {!isCancelled && onRateFeedback && (
+        <section className="card feedback-prompt" aria-label="Rate this match">
+          <p className="muted">How was this match? Rate or suggest an upgrade:</p>
+          <div className="reaction-grid">
+            {QUICK_REACTIONS.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className={`reaction-btn s-${item.id}`}
+                onClick={() => onRateFeedback(item.id)}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
 
       <div className="row">
         <button

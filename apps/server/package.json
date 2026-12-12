@@ -12,9 +12,11 @@
   },
   "dependencies": {
     "@generals/engine": "*",
+    "pg": "^8.23.1",
     "socket.io": "^4.8.1"
   },
   "devDependencies": {
+    "@types/pg": "^8.23.1",
     "socket.io-client": "^4.8.1",
     "tsx": "^4.19.3"
   }

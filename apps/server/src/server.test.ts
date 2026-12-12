@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, describe, expect, test } from 'vitest';
 import { io as createClient, type Socket } from 'socket.io-client';
 import {
@@ -598,5 +601,333 @@ describe('authoritative Socket.IO game server', () => {
     const [rJoined, rState] = await Promise.all([rejoinJoinedP, rejoinStateP]);
     expect(rJoined.colors).toEqual(['olive', 'purple']);
     expect(rState.colors).toEqual(['olive', 'purple']);
+  });
+});
+
+describe('telemetry tracker, feedback, and admin API', () => {
+  const apps: ServerApp[] = [];
+  const sockets: ClientSocket[] = [];
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    while (sockets.length > 0) {
+      sockets.pop()!.disconnect();
+    }
+    while (apps.length > 0) {
+      await apps.pop()!.close();
+    }
+    while (tempDirs.length > 0) {
+      rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  async function bootServer(opts?: Parameters<typeof createServerApp>[0]) {
+    const app = createServerApp({
+      rng: () => 0,
+      ...opts,
+    });
+    const port = await app.listen(0);
+    apps.push(app);
+    return { app, url: `http://127.0.0.1:${port}` };
+  }
+
+  async function connectClient(url: string): Promise<ClientSocket> {
+    const client: ClientSocket = createClient(url, {
+      transports: ['websocket'],
+      forceNew: true,
+      reconnection: false,
+    });
+    sockets.push(client);
+    await new Promise<void>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('Socket connect timeout')), 4000);
+      client.once('connect', () => {
+        clearTimeout(t);
+        resolve();
+      });
+      client.once('connect_error', (err) => {
+        clearTimeout(t);
+        reject(err);
+      });
+    });
+    return client;
+  }
+
+  test('tracks unique players, local games, live connections, and online matches', async () => {
+    const { url } = await bootServer({ adminKey: 'secret-admin-key' });
+
+    // Record visits from two unique clients (one repeated twice)
+    const v1 = await fetch(`${url}/api/track`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'visit', clientId: 'player-alpha-001' }),
+    });
+    expect(v1.status).toBe(200);
+
+    const v1Dup = await fetch(`${url}/api/track`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'visit', clientId: 'player-alpha-001' }),
+    });
+    expect(v1Dup.status).toBe(200);
+
+    const v2 = await fetch(`${url}/api/track`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'visit', clientId: 'player-beta-002' }),
+    });
+    expect(v2.status).toBe(200);
+
+    // Record local pass-and-play game start & finish
+    const lStart = await fetch(`${url}/api/track`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'local_start', clientId: 'player-alpha-001' }),
+    });
+    expect(lStart.status).toBe(200);
+
+    const lEnd = await fetch(`${url}/api/track`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'local_finish',
+        clientId: 'player-alpha-001',
+        moveCount: 14,
+        reason: 'flag_captured',
+      }),
+    });
+    expect(lEnd.status).toBe(200);
+
+    // Connect two online sockets, start and finish a match
+    const c0 = await connectClient(url);
+    const c1 = await connectClient(url);
+
+    const createdP = waitForEvent(c0, 'room:created');
+    c0.emit('room:create', { nickname: 'Alice', turnSeconds: 0 });
+    const created = await createdP;
+
+    const joinedP = waitForEvent(c1, 'room:joined');
+    c1.emit('room:join', { roomCode: created.roomCode, nickname: 'Bob' });
+    await joinedP;
+
+    const state0P = waitForEvent(c0, 'match:state');
+    const state1P = waitForEvent(c1, 'match:state');
+    c0.emit('setup:submit', { roomCode: created.roomCode, placements: deterministicSetup(0) });
+    c1.emit('setup:submit', { roomCode: created.roomCode, placements: deterministicSetup(1) });
+    await Promise.all([state0P, state1P]);
+
+    const midStatsRes = await fetch(`${url}/api/stats`);
+    expect(midStatsRes.status).toBe(200);
+    const midStats = (await midStatsRes.json()) as {
+      onlineNow: number;
+      activeRooms: number;
+      uniquePlayers: number;
+      totalMatches: number;
+      onlineMatches: number;
+      localMatches: number;
+    };
+    expect(midStats.onlineNow).toBe(2);
+    expect(midStats.activeRooms).toBe(1);
+    expect(midStats.uniquePlayers).toBe(2);
+    expect(midStats.onlineMatches).toBe(1);
+    expect(midStats.localMatches).toBe(1);
+    expect(midStats.totalMatches).toBe(2);
+
+    const end0P = waitForEvent(c0, 'match:end');
+    c0.emit('concede', { roomCode: created.roomCode });
+    await end0P;
+
+    const adminRes = await fetch(`${url}/api/admin/overview`, {
+      headers: { 'X-Admin-Key': 'secret-admin-key' },
+    });
+    expect(adminRes.status).toBe(200);
+    const overview = (await adminRes.json()) as {
+      stats: {
+        uniquePlayers: number;
+        totalVisits: number;
+        matchesStarted: number;
+        matchesFinished: number;
+        onlineMatchesStarted: number;
+        onlineMatchesFinished: number;
+        localMatchesStarted: number;
+        localMatchesFinished: number;
+      };
+    };
+    expect(overview.stats.uniquePlayers).toBe(2);
+    expect(overview.stats.totalVisits).toBe(3);
+    expect(overview.stats.matchesStarted).toBe(2);
+    expect(overview.stats.matchesFinished).toBe(2);
+    expect(overview.stats.onlineMatchesStarted).toBe(1);
+    expect(overview.stats.onlineMatchesFinished).toBe(1);
+    expect(overview.stats.localMatchesStarted).toBe(1);
+    expect(overview.stats.localMatchesFinished).toBe(1);
+  });
+
+  test('validates feedback payloads and enforces feedback rate limits', async () => {
+    const { url: validationUrl } = await bootServer();
+
+    const badSentiment = await fetch(`${validationUrl}/api/feedback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sentiment: 'amazing',
+        category: 'upgrade',
+        comment: 'Great game!',
+      }),
+    });
+    expect(badSentiment.status).toBe(400);
+
+    const badCategory = await fetch(`${validationUrl}/api/feedback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sentiment: 'love',
+        category: 'invalid-cat',
+        comment: 'Great game!',
+      }),
+    });
+    expect(badCategory.status).toBe(400);
+
+    const { url } = await bootServer({ feedbackRateLimitMax: 2 });
+
+    const ok1 = await fetch(`${url}/api/feedback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sentiment: 'love',
+        category: 'upgrade',
+        comment: 'Add ranked matchmaking!',
+        nickname: 'GeneralOne',
+        contextMode: 'online',
+      }),
+    });
+    expect(ok1.status).toBe(201);
+
+    const ok2 = await fetch(`${url}/api/feedback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sentiment: 'hate',
+        category: 'bug',
+        comment: 'Turn timer felt too fast',
+      }),
+    });
+    expect(ok2.status).toBe(201);
+
+    const limited = await fetch(`${url}/api/feedback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sentiment: 'like',
+        category: 'general',
+        comment: 'One more comment',
+      }),
+    });
+    expect(limited.status).toBe(429);
+  });
+
+  test('admin overview requires configured key, filters by sentiment, and deletes feedback', async () => {
+    // 1. Unconfigured ADMIN_KEY returns 503
+    const { url: unconfiguredUrl } = await bootServer({ adminKey: '' });
+    const res503 = await fetch(`${unconfiguredUrl}/api/admin/overview`);
+    expect(res503.status).toBe(503);
+
+    // 2. Configured ADMIN_KEY enforces auth
+    const { url } = await bootServer({ adminKey: 'top-secret-key' });
+
+    const missingAuth = await fetch(`${url}/api/admin/overview`);
+    expect(missingAuth.status).toBe(401);
+
+    const wrongAuth = await fetch(`${url}/api/admin/overview`, {
+      headers: { 'X-Admin-Key': 'wrong-key' },
+    });
+    expect(wrongAuth.status).toBe(401);
+
+    // Seed two feedback items
+    const f1 = (await (
+      await fetch(`${url}/api/feedback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sentiment: 'love',
+          category: 'upgrade',
+          comment: 'Add AI bot mode',
+          nickname: 'Jerome',
+          contextMode: 'lobby',
+        }),
+      })
+    ).json()) as { ok: boolean; id: number };
+
+    const f2 = (await (
+      await fetch(`${url}/api/feedback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sentiment: 'meh',
+          category: 'gameplay',
+          comment: 'Needs sound slider',
+          contextMode: 'local',
+        }),
+      })
+    ).json()) as { ok: boolean; id: number };
+
+    // Overview returns 14 daily points, sentiment totals, and filtered rows
+    const allRes = await fetch(`${url}/api/admin/overview`, {
+      headers: { 'X-Admin-Key': 'top-secret-key' },
+    });
+    expect(allRes.status).toBe(200);
+    const allData = (await allRes.json()) as {
+      storageMode: string;
+      dailyMatches: Array<{ day: string; online: number; local: number }>;
+      sentimentCounts: { love: number; like: number; meh: number; hate: number; total: number };
+      feedback: Array<{ id: number; sentiment: string; comment: string }>;
+    };
+    expect(allData.storageMode).toBe('memory');
+    expect(allData.dailyMatches).toHaveLength(14);
+    expect(allData.sentimentCounts).toEqual({ love: 1, like: 0, meh: 1, hate: 0, total: 2 });
+    expect(allData.feedback.map((item) => item.id)).toEqual([f2.id, f1.id]);
+
+    const loveRes = await fetch(`${url}/api/admin/overview?sentiment=love`, {
+      headers: { 'X-Admin-Key': 'top-secret-key' },
+    });
+    expect(loveRes.status).toBe(200);
+    const loveData = (await loveRes.json()) as {
+      feedback: Array<{ id: number; sentiment: string; comment: string }>;
+    };
+    expect(loveData.feedback).toHaveLength(1);
+    expect(loveData.feedback[0].id).toBe(f1.id);
+
+    // Delete requires auth and returns 404 for unknown IDs
+    const unauthDelete = await fetch(`${url}/api/admin/feedback/${f1.id}`, { method: 'DELETE' });
+    expect(unauthDelete.status).toBe(401);
+
+    const delOk = await fetch(`${url}/api/admin/feedback/${f1.id}`, {
+      method: 'DELETE',
+      headers: { 'X-Admin-Key': 'top-secret-key' },
+    });
+    expect(delOk.status).toBe(200);
+
+    const delMissing = await fetch(`${url}/api/admin/feedback/${f1.id}`, {
+      method: 'DELETE',
+      headers: { 'X-Admin-Key': 'top-secret-key' },
+    });
+    expect(delMissing.status).toBe(404);
+  });
+
+  test('unknown /api/* returns JSON 404 while /admin serves SPA index.html when static serving is enabled', async () => {
+    const tmpStatic = mkdtempSync(path.join(os.tmpdir(), 'generals-static-'));
+    tempDirs.push(tmpStatic);
+    writeFileSync(path.join(tmpStatic, 'index.html'), '<!doctype html><html><body>SPA</body></html>');
+
+    const { url } = await bootServer({ serveStatic: true, staticDir: tmpStatic });
+
+    const api404 = await fetch(`${url}/api/does-not-exist`);
+    expect(api404.status).toBe(404);
+    expect(api404.headers.get('content-type')).toContain('application/json');
+    expect(await api404.json()).toEqual({ error: 'Not found' });
+
+    const adminPage = await fetch(`${url}/admin`);
+    expect(adminPage.status).toBe(200);
+    expect(adminPage.headers.get('content-type')).toContain('text/html');
+    expect(await adminPage.text()).toContain('SPA');
   });
 });

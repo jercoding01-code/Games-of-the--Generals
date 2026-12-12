@@ -32,6 +32,7 @@ import { Board } from './components/Board.js';
 import { ColorPicker } from './components/ColorPicker.js';
 import { ConcedeModal } from './components/ConcedeModal.js';
 import { EmoteBar } from './components/EmoteBar.js';
+import { FeedbackModal } from './components/FeedbackModal.js';
 import { FlagArt } from './components/FlagArt.js';
 import { FlagPicker } from './components/FlagPicker.js';
 import { GameOverPanel } from './components/GameOverPanel.js';
@@ -51,6 +52,14 @@ import {
   soundKindForView,
 } from './lib/helpers.js';
 import { playSound } from './lib/sound.js';
+import {
+  fetchPublicStats,
+  trackLocalMatchFinish,
+  trackLocalMatchStart,
+  trackVisitOncePerSession,
+  type FeedbackSentiment,
+  type PublicStatsResponse,
+} from './net/api.js';
 import type { RoomPhase } from './net/protocol.js';
 import {
   clearStoredSession,
@@ -60,7 +69,7 @@ import {
 } from './net/socket.js';
 
 type ThemeMode = 'system' | 'light' | 'dark';
-type ModalKind = 'none' | 'guide' | 'concede';
+type ModalKind = 'none' | 'guide' | 'concede' | 'feedback';
 
 interface OnlineMatch {
   phase: RoomPhase;
@@ -173,6 +182,8 @@ export function App() {
   const [socketConnected, setSocketConnected] = useState<boolean>(false);
   const [bannerError, setBannerError] = useState<string>('');
   const [copiedNotice, setCopiedNotice] = useState<string>('');
+  const [publicStats, setPublicStats] = useState<PublicStatsResponse | null>(null);
+  const [feedbackPreset, setFeedbackPreset] = useState<FeedbackSentiment | null>(null);
 
   const [online, setOnline] = useState<OnlineMatch | null>(null);
   const [local, setLocal] = useState<LocalMatch | null>(null);
@@ -248,6 +259,32 @@ export function App() {
       // ignore
     }
   }, [soundEnabled]);
+
+  // Track unique browser session visits and keep lobby player stats fresh.
+  useEffect(() => {
+    trackVisitOncePerSession();
+  }, []);
+
+  useEffect(() => {
+    if (online || local) return;
+    let active = true;
+    const refresh = () => {
+      void fetchPublicStats().then((stats) => {
+        if (active && stats) setPublicStats(stats);
+      });
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 30_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [online, local]);
+
+  function openFeedback(preset: FeedbackSentiment | null = null) {
+    setFeedbackPreset(preset);
+    setModal('feedback');
+  }
 
   // Attach Socket.IO event handlers for multi-device online play.
   useEffect(() => {
@@ -706,6 +743,7 @@ export function App() {
     } else {
       const first: Player = Math.random() < 0.5 ? 0 : 1;
       const game = createGame(local.setups[0]!, placements, first);
+      trackLocalMatchStart();
       setLocal({
         ...local,
         phase: 'handover',
@@ -747,6 +785,9 @@ export function App() {
 
     if (selected && legalMoves(g, selected).some((m) => m.row === r && m.col === c)) {
       const nextGame = applyMove(g, selected, { row: r, col: c });
+      if (nextGame.over) {
+        trackLocalMatchFinish(nextGame.moveCount, nextGame.reason ?? undefined);
+      }
       setSelected(null);
       setLocal({
         ...local,
@@ -783,9 +824,11 @@ export function App() {
     if (online) {
       getSocket().emit('concede', { roomCode: online.roomCode });
     } else if (local && local.game && !local.game.over) {
+      const ended = concede(local.game, local.viewer);
+      trackLocalMatchFinish(ended.moveCount, ended.reason ?? 'concede');
       setLocal({
         ...local,
-        game: concede(local.game, local.viewer),
+        game: ended,
         phase: 'over',
       });
     }
@@ -1041,6 +1084,7 @@ export function App() {
               isOnline={false}
               onPrimaryAction={startLocalGame}
               onMainMenu={() => setLocal(null)}
+              onRateFeedback={(s) => openFeedback(s)}
             />
           </div>
         );
@@ -1313,6 +1357,7 @@ export function App() {
                 }
               }}
               onMainMenu={handleLeaveOnlineRoom}
+              onRateFeedback={(s) => openFeedback(s)}
               emoteSlot={
                 !isCancelled ? (
                   <EmoteBar
@@ -1352,6 +1397,23 @@ export function App() {
           <PieceTile rank="PVT" owner={0} />
           <PieceTile rank="FLAG" owner={0} flagId={myFlag} />
         </div>
+
+        {publicStats && (
+          <div className="stats-strip" aria-label="Community game stats">
+            <span className="stats-item">
+              <span className="live-dot" aria-hidden="true" />
+              <strong>{publicStats.onlineNow}</strong> online now
+            </span>
+            <span className="stats-item">
+              <strong>{publicStats.uniquePlayers}</strong>{' '}
+              {publicStats.uniquePlayers === 1 ? 'player' : 'players'}
+            </span>
+            <span className="stats-item">
+              <strong>{publicStats.totalMatches}</strong>{' '}
+              {publicStats.totalMatches === 1 ? 'game' : 'games'} played
+            </span>
+          </div>
+        )}
 
         {bannerError && (
           <p className="note bad" role="alert">
@@ -1441,6 +1503,9 @@ export function App() {
             <button type="button" className="btn" onClick={() => setModal('guide')}>
               Ranks &amp; rules
             </button>
+            <button type="button" className="btn" onClick={() => openFeedback(null)}>
+              Send feedback
+            </button>
           </div>
           <p className="fine">
             Online room codes connect two phones or computers through the authoritative arbiter
@@ -1472,6 +1537,13 @@ export function App() {
         opponentName={concedeOpponentName}
         onConfirm={handleConcedeConfirm}
         onCancel={() => setModal('none')}
+      />
+      <FeedbackModal
+        open={modal === 'feedback'}
+        initialSentiment={feedbackPreset}
+        defaultNickname={nickname}
+        contextMode={online ? 'online' : local ? 'local' : 'lobby'}
+        onClose={() => setModal('none')}
       />
     </>
   );

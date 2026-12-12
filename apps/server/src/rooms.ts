@@ -46,6 +46,14 @@ export interface RoomManagerOptions {
   /** Test hook: overrides positive turnSeconds durations in milliseconds (0 still disables timers). */
   turnDurationMsOverride?: number;
   rng?: () => number;
+  onMatchStarted?: (info: { mode: 'online'; roomCode: string; matchId: number }) => void;
+  onMatchEnded?: (info: {
+    mode: 'online';
+    roomCode: string;
+    matchId: number;
+    moveCount: number;
+    reason: string;
+  }) => void;
 }
 
 interface SeatState {
@@ -89,6 +97,8 @@ export class RoomManager {
   private readonly idleCleanupMs: number;
   private readonly turnDurationMsOverride: number | undefined;
   private readonly rng: () => number;
+  private readonly onMatchStarted?: RoomManagerOptions['onMatchStarted'];
+  private readonly onMatchEnded?: RoomManagerOptions['onMatchEnded'];
 
   constructor(io: TypedServer, options: RoomManagerOptions = {}) {
     this.io = io;
@@ -98,6 +108,8 @@ export class RoomManager {
     this.idleCleanupMs = options.idleCleanupMs ?? 15 * 60_000;
     this.turnDurationMsOverride = options.turnDurationMsOverride;
     this.rng = options.rng ?? Math.random;
+    this.onMatchStarted = options.onMatchStarted;
+    this.onMatchEnded = options.onMatchEnded;
   }
 
   public activeCount(): number {
@@ -463,6 +475,7 @@ export class RoomManager {
       room.phase = 'playing';
       this.resetTurnTimer(room);
       this.broadcastMatchState(room);
+      this.onMatchStarted?.({ mode: 'online', roomCode: room.roomCode, matchId: room.matchId });
     }
   }
 
@@ -880,6 +893,16 @@ export class RoomManager {
     }
 
     this.scheduleIdleCleanupIfEmpty(room);
+
+    if (game.reason !== 'cancelled') {
+      this.onMatchEnded?.({
+        mode: 'online',
+        roomCode: room.roomCode,
+        matchId: room.matchId,
+        moveCount: game.moveCount,
+        reason: game.reason,
+      });
+    }
   }
 
   private broadcastSetupStatus(room: Room): void {
